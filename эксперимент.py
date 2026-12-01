@@ -1,4 +1,4 @@
-"""Обучение сети RBF и сравнение с прогнозами Нейросимулятора 5."""
+"""Обучение сети RBF и сравнение с прогнозами Нейросимулятора 5"""
 
 import argparse
 import json
@@ -48,8 +48,6 @@ def write_simulator_inputs(splits, output):
     scenario = splits['scenario'][FEATURES].copy()
     scenario.columns = ['X1', 'X2', 'X3', 'X4']
     scenario.to_excel(output / 'нейросимулятор_сценарии.xlsx', index=False)
-    # На вкладке «Проверка» требуется D1. Для сценариев это техническое поле,
-    # которое не участвует в прогнозе и исключается из расчёта ошибок.
     combined = pd.concat([splits['validation'], splits['test'], splits['scenario'].assign(
         cost_usd=300_000 + 1_000 * np.arange(len(scenario)))], ignore_index=True)
     combined.columns = ['X1', 'X2', 'X3', 'X4', 'D1']
@@ -62,7 +60,7 @@ def errors(actual, forecast):
 
 
 class RBFNetwork:
-    """Один слой радиально-базисных нейронов и линейный выход."""
+    """Один слой радиально-базисных нейронов и линейный выход"""
 
     def __init__(self, neurons, width_factor):
         self.neurons = neurons
