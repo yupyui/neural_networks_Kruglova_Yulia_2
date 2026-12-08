@@ -1,4 +1,4 @@
-"""Пересчёт ошибок, сравнение с аналогами и проверка по участкам."""
+"""Сравнение Нейросимулятора и табличного трансформера на одних и тех же разрешениях."""
 
 import argparse
 import csv
@@ -12,7 +12,7 @@ import numpy as np
 from openpyxl import load_workbook
 
 
-MODELS = ('Медиана обучения', 'Метод аналогов', 'Нейросимулятор 5', 'RBF')
+MODELS = ('Нейросимулятор 5', 'Трансформер')
 FEATURES = ('year', 'latitude', 'longitude', 'attached_garage_mentioned', 'cost_usd')
 
 
@@ -25,9 +25,9 @@ def archived_data(path):
     """Восстанавливает порядок строк и прогнозы двух сетей из книги эксперимента."""
     if path.is_dir():
         data = rows_from_csv((path / 'дома_сиэтла.csv').read_bytes())
-        workbook_path = path / 'Сравнение моделей и графики.xlsx'
+        workbook_path = path / 'Данные' / 'Сравнение моделей и графики.xlsx'
         if not workbook_path.is_file():
-            workbook_path = path / 'Данные' / workbook_path.name
+            workbook_path = path / workbook_path.name
         workbook_bytes = workbook_path.read_bytes()
     else:
         with ZipFile(path) as archive:
@@ -71,14 +71,6 @@ def valid_coordinates(features):
     return (np.abs(features[:, 1]) <= 90) & (np.abs(features[:, 2]) <= 180)
 
 
-def comparable_costs(train, features):
-    #разницы берём в годах и приближённых километрах на широте Сиэтла, несовпадение отметок о гараже даёт единицу в последнем слагаемом
-    scale = np.array([1., 111., 111. * np.cos(np.deg2rad(47.6)), 1.])
-    distances = np.sum(((features[:, None, :] - train[None, :, :4]) * scale) ** 2, axis=2)
-    nearest = np.argsort(distances, axis=1, kind='stable')[:, :30]
-    return {k: np.median(train[nearest[:, :k], 4], axis=1) for k in (5, 15, 30)}
-
-
 def scores(actual, forecast):
     e = np.asarray(forecast) - actual
     return {'mae': float(np.abs(e).mean()), 'rmse': float(np.sqrt((e ** 2).mean())),
@@ -87,17 +79,12 @@ def scores(actual, forecast):
 
 
 def group_results(rows, forecasts):
-    actual = rows[:, 5]
+    # Сначала усредняем ошибки внутри участка, затем даём участкам равный вес.
     _, groups = np.unique(rows[:, 2:4], axis=0, return_inverse=True)
     counts = np.bincount(groups)
-    residuals = np.abs(forecasts - actual[:, None])
-    #сначала считаем среднюю ошибку внутри участка, затем даём участкам равный вес
-    per_group = np.array([np.bincount(groups, weights=col)/counts for col in residuals.T])
-    diffs = np.bincount(groups, weights=residuals[:, 2] - residuals[:, 3])
-    sampled = np.random.default_rng(42).integers(0, len(counts), size=(5000, len(counts)))
-    paired_samples = diffs[sampled].sum(axis=1)/counts[sampled].sum(axis=1)
-    return {'count': len(counts), 'macro_mae': dict(zip(MODELS, per_group.mean(axis=1).tolist(), strict=True)),
-            'paired_mae_ci': np.quantile(paired_samples, (.025, .975)).tolist()}
+    residuals = np.abs(forecasts - rows[:, 5, None])
+    macro = [float((np.bincount(groups, weights=col) / counts).mean()) for col in residuals.T]
+    return {'count': len(counts), 'macro_mae': dict(zip(MODELS, macro, strict=True))}
 
 
 def main(archive, model, output):
@@ -108,46 +95,41 @@ def main(archive, model, output):
     assert (len(data), len(train), len(validation), len(test)) == (5760, 3882, 907, 945)
     assert set(map(tuple, np.vstack((train, validation[:, 1:6], test[:, 1:6])))).issubset(set(map(tuple, data)))
     districts = [set(map(tuple, part[:, start:start+2]))
-                for part, start in ((train, 1), (validation, 2), (test, 2))]
+                 for part, start in ((train, 1), (validation, 2), (test, 2))]
     assert not (districts[0] & districts[1] or districts[0] & districts[2] or districts[1] & districts[2])
-    #выбираем число аналогов на валидации, а тестовые строки используем для итоговой оценки
-    alternative_validation = comparable_costs(train, validation[:, 1:5])
-    settings = {k: scores(validation[:, 5], p)['mae'] for k, p in alternative_validation.items()}
-    k = min(settings, key=settings.get)
-    np.testing.assert_allclose(simulator_forecasts(project, test[:, 1:5]), test[:, 6], atol=.01, rtol=0)
-    np.testing.assert_allclose(simulator_forecasts(project, validation[:, 1:5]), validation[:, 6], atol=.01, rtol=0)
-    median = float(np.median(train[:, 4]))
-    predictions = np.column_stack((np.full(len(test), median), comparable_costs(train, test[:, 1:5])[k], test[:, 6:8]))
-    full_scores = {key: scores(test[:, 5], x) for key, x in zip(MODELS, predictions.T, strict=True)}
+
+    for split in (validation, test):
+        np.testing.assert_allclose(simulator_forecasts(project, split[:, 1:5]), split[:, 6], atol=.01, rtol=0)
     clean = valid_coordinates(test[:, 1:5])
     q1, q3 = np.quantile(train[:, 4], [.25, .75])
     bins = np.digitize(test[:, 5], [q1, q3], right=True)
-    bands = []
-    for position in range(3):
-        inside = bins == position
-        bands.append({'count': int(inside.sum()), 'scores': {
-            name: scores(test[inside, 5], pred[inside])
-            for name, pred in zip(MODELS, predictions.T, strict=True)}})
-    scenario_site = [47.67, -122.38]
-    scenario_support = train[np.all(train[:, 1:3] == scenario_site, axis=1)]
-    summary = {'sample_counts': [len(data), len(train), len(validation), len(test)],
-            'validation_analogs': settings, 'k': k, 'train_median': median,
-            'test': full_scores, 'test_valid_coordinates': {name: scores(test[clean, 5], p[clean])
-                for name, p in zip(MODELS, predictions.T, strict=True)},
-            'invalid_coordinates': [int((~valid_coordinates(a)).sum()) for a in (train, validation[:, 1:5], test[:, 1:5])],
-            'by_location': group_results(test[clean], predictions[clean]),
-            'band_limits': [float(q1), float(q3)], 'bands': bands,
-            'scenario_site': scenario_site, 'scenario_support': len(scenario_support),
-            'scenarios': scenarios.tolist(),
 
-            'test_chart_examples': [int(i) for i in np.random.default_rng(42).choice(945, 14, replace=False)[:6]+1],
-            'selected_examples': [test[i-1].tolist() for i in (84, 411)]}
+    def compare(split):
+        return {name: scores(split[:, 5], values) for name, values in zip(MODELS, split[:, 6:8].T, strict=True)}
+
+    scenario_site = [47.67, -122.38]
+    summary = {
+        'sample_counts': [len(data), len(train), len(validation), len(test)],
+        'validation': compare(validation),
+        'test': compare(test),
+        'test_valid_coordinates': compare(test[clean]),
+        'invalid_coordinates': [int((~valid_coordinates(a)).sum())
+                                for a in (train, validation[:, 1:5], test[:, 1:5])],
+        'by_location': group_results(test[clean], test[clean, 6:8]),
+        'band_limits': [float(q1), float(q3)],
+        'bands': [{'count': int((bins == i).sum()), 'scores': compare(test[bins == i])} for i in range(3)],
+        'scenario_site': scenario_site,
+        'scenario_support': int(np.all(train[:, 1:3] == scenario_site, axis=1).sum()),
+        'scenarios': scenarios.tolist(),
+        'test_chart_examples': [int(i) for i in np.random.default_rng(42).choice(945, 14, replace=False)[:6] + 1],
+    }
     output.mkdir(parents=True, exist_ok=True)
     (output / 'расширенная_проверка.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     with (output / 'прогнозы_для_расширенной_проверки.csv').open('w', encoding='utf-8-sig', newline='') as file:
         writer = csv.writer(file)
-        writer.writerow(['Номер примера','Год заявки','Широта','Долгота','Гараж','Оценка в разрешении, долл. США',*MODELS])
-        writer.writerows(np.column_stack((test[:, :6], predictions)))
+        writer.writerow(['Номер примера', 'Год заявки', 'Широта', 'Долгота', 'Гараж',
+                         'Оценка в разрешении, долл. США', *MODELS])
+        writer.writerows(test)
     print(json.dumps({key: value for key, value in summary.items() if key != 'scenarios'}, ensure_ascii=False, indent=2))
 
 

@@ -1,4 +1,4 @@
-"""Обучение сети RBF и сравнение с прогнозами Нейросимулятора 5"""
+"""Подготовка выборок и проверка прогнозов Нейросимулятора 5."""
 
 import argparse
 import json
@@ -8,20 +8,13 @@ from xml.etree import ElementTree as ET
 import numpy as np
 import pandas as pd
 from openpyxl import load_workbook
-from sklearn.cluster import KMeans
-from sklearn.linear_model import Ridge
-from sklearn.metrics.pairwise import euclidean_distances
 from sklearn.model_selection import GroupShuffleSplit
-from sklearn.preprocessing import StandardScaler
-from threadpoolctl import threadpool_limits
 
 
 FEATURES = ['year', 'latitude', 'longitude', 'attached_garage_mentioned']
 TARGET = 'cost_usd'
-RBF = 'rbf_prediction_usd'
 SIMULATOR = 'simulator_usd'
 SEED = 42
-USD_SCALE = 100_000
 
 
 def split_data(data):
@@ -60,50 +53,6 @@ def write_simulator_inputs(splits, output):
 def errors(actual, forecast):
     difference = np.asarray(forecast) - np.asarray(actual)
     return {'MAE': float(np.abs(difference).mean()), 'RMSE': float(np.sqrt((difference ** 2).mean()))}
-
-
-class RBFNetwork:
-    """Один слой радиально-базисных нейронов и линейный выход"""
-
-    def __init__(self, neurons, width_factor):
-        self.neurons = neurons
-        self.width_factor = width_factor
-
-    def features(self, inputs):
-        distances = euclidean_distances(inputs, self.centers, squared=True)
-        return np.exp(-distances / (2 * self.width ** 2))
-
-    def fit(self, inputs, targets):
-        #центры групп определяются из обучения, а выход подбирается линейной регрессией
-        self.centers = KMeans(n_clusters=self.neurons, n_init=5, random_state=SEED).fit(inputs).cluster_centers_
-        distances = euclidean_distances(self.centers)
-        self.width = self.width_factor * np.median(distances[np.triu_indices(len(distances), k=1)])
-        self.output = Ridge(alpha=.1).fit(self.features(inputs), targets / USD_SCALE)
-
-    def predict(self, inputs):
-        return np.maximum(0, self.output.predict(self.features(inputs)) * USD_SCALE)
-
-
-def train_rbf(splits):
-    scaler = StandardScaler().fit(splits['train'][FEATURES])
-    x_train = scaler.transform(splits['train'][FEATURES])
-    x_validation = scaler.transform(splits['validation'][FEATURES])
-    trials = []
-    models = []
-    with threadpool_limits(limits=1):
-        for neurons in (12, 24, 48):
-            for width in (.4, .8):
-                model = RBFNetwork(neurons, width)
-                model.fit(x_train, splits['train'][TARGET])
-                measurement = errors(splits['validation'][TARGET], model.predict(x_validation))
-                trials.append({'neurons': neurons, 'width_factor': width, **measurement})
-                models.append(model)
-        #выбираем настройки только по валидации, не просматривая ошибки на тесте
-        best_index = min(range(len(trials)), key=lambda index: trials[index]['MAE'])
-        for label in ('validation', 'test', 'scenario'):
-            frame = splits[label]
-            frame[RBF] = models[best_index].predict(scaler.transform(frame[FEATURES]))
-    return pd.DataFrame(trials), trials[best_index]
 
 
 def read_simulator_export(path, splits):
@@ -177,10 +126,7 @@ def run(data_path, output, export=None, model=None):
     splits = split_data(pd.read_csv(data_path)[[*FEATURES, TARGET]])
     output.mkdir(parents=True, exist_ok=True)
     write_simulator_inputs(splits, output)
-    trials, best = train_rbf(splits)
-    trials.to_csv(output / 'настройки_rbf.csv', index=False)
-    summary = {'sample_counts': {label: len(frame) for label, frame in splits.items()},
-            'rbf_settings': best}
+    summary = {'sample_counts': {label: len(frame) for label, frame in splits.items()}}
     if export is not None:
         read_simulator_export(export, splits)
     if model is not None:
@@ -194,16 +140,15 @@ def run(data_path, output, export=None, model=None):
         predictions = frame.reset_index(drop=True).copy()
         predictions.insert(0, 'example', np.arange(1, len(predictions) + 1))
         predictions.to_csv(output / f'прогнозы_{label}.csv', index=False)
-        if label != 'scenario':
-            summary[label] = {key: errors(frame[TARGET], frame[key]) for key in (RBF, SIMULATOR) if key in frame}
+        if label != 'scenario' and SIMULATOR in frame:
+            summary[label] = {SIMULATOR: errors(frame[TARGET], frame[SIMULATOR])}
     test = splits['test']
-    summary['median_baseline_test'] = errors(test[TARGET], splits['train'][TARGET].median())
     valid_location = test.latitude.between(-90, 90) & test.longitude.between(-180, 180)
     summary['invalid_test_coordinates'] = int((~valid_location).sum())
-    if valid_location.any():
+    if valid_location.any() and SIMULATOR in test:
         regular = test.loc[valid_location]
         summary['test_without_invalid_coordinates'] = {
-            key: errors(regular[TARGET], regular[key]) for key in (RBF, SIMULATOR) if key in regular}
+            SIMULATOR: errors(regular[TARGET], regular[SIMULATOR])}
     (output / 'итоги.json').write_text(json.dumps(summary, indent=2), encoding='utf-8')
     print(json.dumps(summary, indent=2))
 
