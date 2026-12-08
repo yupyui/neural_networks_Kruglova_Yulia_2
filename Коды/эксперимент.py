@@ -25,6 +25,7 @@ USD_SCALE = 100_000
 
 
 def split_data(data):
+    #одни и те же округлённые координаты целиком относятся к одной выборке
     groups = data.groupby(['latitude', 'longitude']).ngroup()
     splitter = GroupShuffleSplit(n_splits=1, test_size=.30, random_state=SEED)
     train_idx, rest_idx = next(splitter.split(data, groups=groups))
@@ -32,6 +33,7 @@ def split_data(data):
     val_idx, test_idx = next(splitter.split(data.iloc[rest_idx], groups=groups.iloc[rest_idx]))
     train = data.iloc[train_idx].copy()
     q1, q3 = train[TARGET].quantile([.25, .75])
+    #отбор очень необычных стоимостей применяется только к обучающим строкам
     iqr = q3 - q1
     train = train.loc[train[TARGET].between(q1 - 3 * iqr, q3 + 3 * iqr)].copy()
     location = train.groupby(['latitude', 'longitude']).size().idxmax()
@@ -48,6 +50,7 @@ def write_simulator_inputs(splits, output):
     scenario = splits['scenario'][FEATURES].copy()
     scenario.columns = ['X1', 'X2', 'X3', 'X4']
     scenario.to_excel(output / 'нейросимулятор_сценарии.xlsx', index=False)
+    #техническая колонка D1 для сценариев нужна программе при общей выгрузке, её значения не входят ни в обучение сети, ни в расчёт ошибок
     combined = pd.concat([splits['validation'], splits['test'], splits['scenario'].assign(
         cost_usd=300_000 + 1_000 * np.arange(len(scenario)))], ignore_index=True)
     combined.columns = ['X1', 'X2', 'X3', 'X4', 'D1']
@@ -71,6 +74,7 @@ class RBFNetwork:
         return np.exp(-distances / (2 * self.width ** 2))
 
     def fit(self, inputs, targets):
+        #центры групп определяются из обучения, а выход подбирается линейной регрессией
         self.centers = KMeans(n_clusters=self.neurons, n_init=5, random_state=SEED).fit(inputs).cluster_centers_
         distances = euclidean_distances(self.centers)
         self.width = self.width_factor * np.median(distances[np.triu_indices(len(distances), k=1)])
@@ -94,6 +98,7 @@ def train_rbf(splits):
                 measurement = errors(splits['validation'][TARGET], model.predict(x_validation))
                 trials.append({'neurons': neurons, 'width_factor': width, **measurement})
                 models.append(model)
+        #выбираем настройки только по валидации, не просматривая ошибки на тесте
         best_index = min(range(len(trials)), key=lambda index: trials[index]['MAE'])
         for label in ('validation', 'test', 'scenario'):
             frame = splits[label]
@@ -175,7 +180,7 @@ def run(data_path, output, export=None, model=None):
     trials, best = train_rbf(splits)
     trials.to_csv(output / 'настройки_rbf.csv', index=False)
     summary = {'sample_counts': {label: len(frame) for label, frame in splits.items()},
-               'rbf_settings': best}
+            'rbf_settings': best}
     if export is not None:
         read_simulator_export(export, splits)
     if model is not None:

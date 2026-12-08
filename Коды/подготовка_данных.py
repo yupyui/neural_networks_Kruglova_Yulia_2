@@ -12,6 +12,7 @@ def prepare(archive):
     with ZipFile(archive) as source:
         raw = pd.read_csv(source.open('building-permits.csv'), low_memory=False)
 
+    #категория города объединяет частные дома и дуплексы, уточняем вид по описанию работ
     permits = raw.loc[
         raw['PermitClass'].eq('Single Family/Duplex')
         & raw['PermitTypeMapped'].eq('Building')
@@ -41,6 +42,7 @@ def prepare(archive):
     permits = permits.loc[permits['EstProjectCost'].gt(1)].copy()
     stats['missing_coordinates'] = int(permits[['Latitude', 'Longitude']].isna().any(axis=1).sum())
     permits = permits.dropna(subset=['Latitude', 'Longitude'])
+    #единица означает упоминание гаража в тексте разрешения
     permits['attached_garage_mentioned'] = permits['Description'].str.contains(
         r'\battached[ -]+garage\b', regex=True, case=False
     ).astype(int)
